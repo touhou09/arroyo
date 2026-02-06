@@ -87,11 +87,41 @@ impl Connector for DeltaLakeConnector {
 
         let (description, connection_type, partition_fields) = match &table.table_type {
             DeltaLakeTableType::Sink(DeltaLakeSink {
-                path, partitioning, ..
+                path,
+                partitioning,
+                path_field,
+                ..
             }) => {
                 BackendConfig::parse_url(path, true)?;
 
-                let description = format!("DeltaLakeSink<{format}, {path}>");
+                // Validate path_field exists in schema and is TEXT
+                if let Some(field_name) = path_field {
+                    let arroyo_schema = schema.arroyo_schema();
+                    match arroyo_schema.schema.field_with_name(field_name) {
+                        Ok(f) => {
+                            if !matches!(f.data_type(), arrow::datatypes::DataType::Utf8) {
+                                anyhow::bail!(
+                                    "sink.path_field '{}' has type {}, but must be TEXT",
+                                    field_name,
+                                    f.data_type()
+                                );
+                            }
+                        }
+                        Err(_) => {
+                            anyhow::bail!(
+                                "sink.path_field '{}' does not exist in the schema",
+                                field_name
+                            );
+                        }
+                    }
+                }
+
+                let path_field_desc = path_field
+                    .as_ref()
+                    .map(|f| format!(", path_field={f}"))
+                    .unwrap_or_default();
+                let description =
+                    format!("DeltaLakeSink<{format}, {path}{path_field_desc}>");
 
                 let exprs = partitioning
                     .partition_expr(&schema.arroyo_schema().schema)?
@@ -159,7 +189,7 @@ impl Connector for DeltaLakeConnector {
                         version: sink.version,
                     },
                     config,
-                    TableFormat::Delta {},
+                    TableFormat::Delta { path_field: sink.path_field.clone() },
                     PartitionerMode::FileConfig(partitioning),
                     None,
                 )

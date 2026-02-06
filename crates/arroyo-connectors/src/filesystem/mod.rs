@@ -35,7 +35,7 @@ const ICON: &str = include_str!("./filesystem.svg");
 
 pub enum TableFormat {
     None,
-    Delta,
+    Delta { path_field: Option<String> },
     Iceberg(Box<sink::iceberg::IcebergTable>),
 }
 
@@ -47,7 +47,7 @@ impl TableFormat {
         schema: &Schema,
     ) -> Result<StorageProvider, DataflowError> {
         Ok(match self {
-            TableFormat::None | TableFormat::Delta => {
+            TableFormat::None | TableFormat::Delta { .. } => {
                 StorageProvider::for_url_with_options(&config.path, config.storage_options.clone())
                     .await
                     .map_err(|e| {
@@ -71,7 +71,7 @@ pub fn make_sink(
     connection_id: Option<String>,
 ) -> Result<ConstructedOperator> {
     let is_local = match table_format {
-        TableFormat::None | TableFormat::Delta => {
+        TableFormat::None | TableFormat::Delta { .. } => {
             let backend_config = BackendConfig::parse_url(&sink.path, true)?;
             backend_config.is_local()
         }

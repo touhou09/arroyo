@@ -62,6 +62,8 @@ pub struct FileSystemSink<BBW: BatchBufferingWriter> {
     event_logger: FsEventLogger,
     partitioner_mode: PartitionerMode,
     partitioner: Option<Arc<Partitioner>>,
+    path_field: Option<String>,
+    path_col: Option<usize>,
     _ts: PhantomData<BBW>,
 }
 
@@ -80,6 +82,10 @@ impl<R: BatchBufferingWriter + Send + 'static> FileSystemSink<R> {
         partitioner_mode: PartitionerMode,
         connection_id: Option<String>,
     ) -> TwoPhaseCommitterOperator<Self> {
+        let path_field = match &table_format {
+            TableFormat::Delta { path_field } => path_field.clone(),
+            _ => None,
+        };
         TwoPhaseCommitterOperator::new(Self {
             sender: None,
             checkpoint_receiver: None,
@@ -87,11 +93,13 @@ impl<R: BatchBufferingWriter + Send + 'static> FileSystemSink<R> {
             format,
             commit_strategy: match &table_format {
                 TableFormat::None => CommitStrategy::PerSubtask,
-                TableFormat::Delta | TableFormat::Iceberg(_) => CommitStrategy::PerOperator,
+                TableFormat::Delta { .. } | TableFormat::Iceberg(_) => CommitStrategy::PerOperator,
             },
             table_format: Some(table_format),
             partitioner: None,
             partitioner_mode,
+            path_field,
+            path_col: None,
             event_logger: FsEventLogger {
                 task_info: None,
                 connection_id: connection_id.unwrap_or_default().into(),
@@ -111,6 +119,26 @@ impl<R: BatchBufferingWriter + Send + 'static> FileSystemSink<R> {
             self.partitioner_mode.clone(),
             &schema.schema,
         )?));
+
+        if let Some(ref field_name) = self.path_field {
+            match schema.schema.field_with_name(field_name) {
+                Ok(f) if matches!(f.data_type(), ::arrow::datatypes::DataType::Utf8) => {
+                    self.path_col = Some(schema.schema.index_of(f.name()).unwrap());
+                }
+                Ok(f) => {
+                    warn!(
+                        "Delta sink configured with path_field '{}', but it has type {}, not TEXT... ignoring",
+                        field_name, f.data_type()
+                    );
+                }
+                Err(_) => {
+                    warn!(
+                        "Delta sink configured with path_field '{}', but that field does not appear in the schema... ignoring",
+                        field_name
+                    );
+                }
+            }
+        }
 
         let table = self.table.clone();
         let format = self.format.clone();
@@ -226,6 +254,7 @@ enum FileSystemMessages {
     Data {
         value: RecordBatch,
         partition: Option<OwnedRow>,
+        table_prefix: Option<String>,
     },
     Init {
         max_file_index: usize,
@@ -392,7 +421,7 @@ pub enum InFlightPartCheckpoint {
 }
 
 struct AsyncMultipartFileSystemWriter<BBW: BatchBufferingWriter> {
-    active_writers: HashMap<Option<OwnedRow>, String>,
+    active_writers: HashMap<(Option<String>, Option<OwnedRow>), String>,
     watermark: Option<SystemTime>,
     max_file_index: usize,
     task_info: Option<Arc<TaskInfo>>,
@@ -419,6 +448,12 @@ pub enum CommitState {
         last_version: i64,
         table: Box<DeltaTable>,
     },
+    DeltaLakeDynamic {
+        tables: HashMap<String, (i64, Box<DeltaTable>)>,
+        base_path: String,
+        storage_options: HashMap<String, String>,
+        schema: ::arrow::datatypes::Schema,
+    },
     Iceberg(Box<IcebergTable>),
     VanillaParquet,
 }
@@ -427,6 +462,7 @@ impl CommitState {
     fn name(&self) -> &'static str {
         match self {
             CommitState::DeltaLake { .. } => "delta",
+            CommitState::DeltaLakeDynamic { .. } => "delta_dynamic",
             CommitState::Iceberg(_) => "iceberg",
             CommitState::VanillaParquet => "none",
         }
@@ -733,7 +769,13 @@ where
     ) -> Result<Self> {
         let mut iceberg_schema = None;
         let commit_state = match table_format {
-            TableFormat::Delta => CommitState::DeltaLake {
+            TableFormat::Delta { path_field: Some(_) } => CommitState::DeltaLakeDynamic {
+                tables: HashMap::new(),
+                base_path: sink_config.path.clone(),
+                storage_options: sink_config.storage_options.clone(),
+                schema: schema.schema_without_timestamp(),
+            },
+            TableFormat::Delta { path_field: None } => CommitState::DeltaLake {
                 last_version: -1,
                 table: Box::new(
                     load_or_create_table(&object_store, &schema.schema_without_timestamp()).await?,
@@ -785,8 +827,8 @@ where
             tokio::select! {
                 Some(message) = self.receiver.recv() => {
                     match message {
-                        FileSystemMessages::Data{value, partition} => {
-                            if let Some(future) = self.get_or_insert_writer(&partition).insert_batch(value).await? {
+                        FileSystemMessages::Data{value, partition, table_prefix} => {
+                            if let Some(future) = self.get_or_insert_writer(&table_prefix, &partition).insert_batch(value).await? {
                                 self.futures.push(future);
                             }
                         },
@@ -831,8 +873,8 @@ where
                 }
                 _ = tokio::time::sleep_until(next_policy_check) => {
                     next_policy_check = tokio::time::Instant::now() + Duration::from_millis(100);
-                    let mut removed_partitions = vec![];
-                    for (partition, filename) in &self.active_writers {
+                    let mut removed_keys = vec![];
+                    for (key, filename) in &self.active_writers {
                             let writer = self.writers.get_mut(filename).unwrap();
                             if let Some(stats) = writer.stats() {
 
@@ -846,18 +888,18 @@ where
                                 let futures = writer.close()?;
                                 if !futures.is_empty() {
                                     self.futures.extend(futures.into_iter());
-                                    removed_partitions.push((partition.clone(), false));
+                                    removed_keys.push((key.clone(), false));
                                 } else {
-                                    removed_partitions.push((partition.clone(), true));
+                                    removed_keys.push((key.clone(), true));
                                 }
                             }
                         }
                     }
-                    if !removed_partitions.is_empty() {
+                    if !removed_keys.is_empty() {
                         self.max_file_index += 1;
                     }
-                    for (partition, remove_writer) in removed_partitions {
-                        let file = self.active_writers.remove(&partition).ok_or_else(|| connector_err!(Internal, NoRetry, "can't find writer {:?}", partition))?;
+                    for (key, remove_writer) in removed_keys {
+                        let file = self.active_writers.remove(&key).ok_or_else(|| connector_err!(Internal, NoRetry, "can't find writer {:?}", key))?;
                         if remove_writer {
                             self.writers.remove(&file);
                         }
@@ -873,20 +915,22 @@ where
 
     fn get_or_insert_writer(
         &mut self,
+        table_prefix: &Option<String>,
         partition: &Option<OwnedRow>,
     ) -> &mut BatchMultipartWriter<BBW> {
-        if !self.active_writers.contains_key(partition) {
-            let new_writer = self.new_writer(partition);
+        let key = (table_prefix.clone(), partition.clone());
+        if !self.active_writers.contains_key(&key) {
+            let new_writer = self.new_writer(table_prefix, partition);
             self.active_writers
-                .insert(partition.clone(), new_writer.name());
+                .insert(key.clone(), new_writer.name());
             self.writers.insert(new_writer.name(), new_writer);
         }
         self.writers
-            .get_mut(self.active_writers.get(partition).unwrap())
+            .get_mut(self.active_writers.get(&key).unwrap())
             .unwrap()
     }
 
-    fn new_writer(&mut self, partition: &Option<OwnedRow>) -> BatchMultipartWriter<BBW> {
+    fn new_writer(&mut self, table_prefix: &Option<String>, partition: &Option<OwnedRow>) -> BatchMultipartWriter<BBW> {
         let filename_strategy = self.file_naming.strategy.unwrap_or_default();
 
         // This forms the base for naming files depending on strategy
@@ -913,6 +957,10 @@ where
             && let Some(hive) = self.partitioner.hive_path(partition)
         {
             filename = format!("{hive}/{filename}");
+        }
+
+        if let Some(prefix) = table_prefix {
+            filename = format!("{prefix}/{filename}");
         }
 
         BatchMultipartWriter::new(
@@ -995,6 +1043,55 @@ where
                     *last_version = new_version;
                 }
             }
+            CommitState::DeltaLakeDynamic {
+                tables,
+                base_path,
+                storage_options,
+                schema,
+            } => {
+                // Group files by table_prefix (first path segment)
+                let mut groups: HashMap<String, Vec<FinishedFile>> = HashMap::new();
+                for file in finished_files.iter() {
+                    if let Some((prefix, rest)) = file.filename.split_once('/') {
+                        groups.entry(prefix.to_string()).or_default().push(FinishedFile {
+                            filename: rest.to_string(),
+                            partition: file.partition.clone(),
+                            size: file.size,
+                            metadata: file.metadata.clone(),
+                        });
+                    } else {
+                        // No prefix — shouldn't happen with path_field set, but handle gracefully
+                        warn!("DeltaLakeDynamic: file without prefix: {}", file.filename);
+                    }
+                }
+
+                for (prefix, relative_files) in groups {
+                    if !tables.contains_key(&prefix) {
+                        let sub_url = format!("{}/{}", base_path.trim_end_matches('/'), prefix);
+                        let provider =
+                            StorageProvider::for_url_with_options(&sub_url, storage_options.clone())
+                                .await
+                                .map_err(|e| {
+                                    connector_err!(
+                                        User,
+                                        NoRetry,
+                                        "failed to create storage provider for dynamic Delta table at '{}': {:?}",
+                                        sub_url,
+                                        e
+                                    )
+                                })?;
+                        let table = delta::load_or_create_table(&provider, schema).await?;
+                        tables.insert(prefix.clone(), (-1, Box::new(table)));
+                    }
+
+                    let (last_version, table) = tables.get_mut(&prefix).unwrap();
+                    if let Some(new_version) =
+                        delta::commit_files_to_delta(&relative_files, table, *last_version).await?
+                    {
+                        *last_version = new_version;
+                    }
+                }
+            }
             CommitState::Iceberg(table) => {
                 table.commit(epoch, &finished_files).await?;
             }
@@ -1019,6 +1116,7 @@ where
     fn delta_version(&mut self) -> i64 {
         match &self.commit_state {
             CommitState::DeltaLake { last_version, .. } => *last_version,
+            CommitState::DeltaLakeDynamic { .. } => 0,
             CommitState::VanillaParquet => 0,
             CommitState::Iceberg { .. } => 0,
         }
@@ -1819,27 +1917,41 @@ impl<R: BatchBufferingWriter + Send + 'static> TwoPhaseCommitter for FileSystemS
     }
 
     async fn insert_batch(&mut self, record: RecordBatch) -> Result<()> {
-        if !self.partitioner.as_ref().unwrap().is_partitioned() {
-            self.sender
-                .as_ref()
-                .unwrap()
-                .send(FileSystemMessages::Data {
-                    value: record,
-                    partition: None,
-                })
-                .await
-                .unwrap();
-        } else {
-            for (partition, batch) in self.partitioner.as_ref().unwrap().partition(&record)? {
+        // Split by path_field if configured (for dynamic Delta table routing)
+        let prefixed_batches: Vec<(Option<String>, RecordBatch)> =
+            if let Some(path_col) = self.path_col {
+                split_batch_by_column(&record, path_col)?
+            } else {
+                vec![(None, record)]
+            };
+
+        for (table_prefix, batch) in prefixed_batches {
+            if !self.partitioner.as_ref().unwrap().is_partitioned() {
                 self.sender
                     .as_ref()
                     .unwrap()
                     .send(FileSystemMessages::Data {
                         value: batch,
-                        partition: Some(partition),
+                        partition: None,
+                        table_prefix,
                     })
                     .await
                     .unwrap();
+            } else {
+                for (partition, sub_batch) in
+                    self.partitioner.as_ref().unwrap().partition(&batch)?
+                {
+                    self.sender
+                        .as_ref()
+                        .unwrap()
+                        .send(FileSystemMessages::Data {
+                            value: sub_batch,
+                            partition: Some(partition),
+                            table_prefix: table_prefix.clone(),
+                        })
+                        .await
+                        .unwrap();
+                }
             }
         }
         Ok(())
@@ -1959,6 +2071,54 @@ impl<R: BatchBufferingWriter + Send + 'static> TwoPhaseCommitter for FileSystemS
     }
 }
 
+/// Splits a RecordBatch into groups by unique string values in the given column.
+/// Returns `(Some(value), sub_batch)` for each unique value, or `(None, ...)` for nulls.
+fn split_batch_by_column(
+    batch: &RecordBatch,
+    col_idx: usize,
+) -> Result<Vec<(Option<String>, RecordBatch)>> {
+    use ::arrow::array::{Array, AsArray};
+    use ::arrow::compute::filter_record_batch;
+    use std::collections::BTreeMap;
+
+    let string_col = batch.column(col_idx).as_string::<i32>();
+
+    // Collect unique values preserving first-seen order via BTreeMap for determinism
+    let mut seen: BTreeMap<Option<&str>, ()> = BTreeMap::new();
+    for i in 0..string_col.len() {
+        let val = if string_col.is_null(i) {
+            None
+        } else {
+            Some(string_col.value(i))
+        };
+        seen.entry(val).or_default();
+    }
+
+    let mut result = Vec::with_capacity(seen.len());
+    for key in seen.keys() {
+        let filter_array: ::arrow::array::BooleanArray = (0..batch.num_rows())
+            .map(|i| {
+                let val = if string_col.is_null(i) {
+                    None
+                } else {
+                    Some(string_col.value(i))
+                };
+                Some(val == *key)
+            })
+            .collect();
+        let filtered = filter_record_batch(batch, &filter_array).map_err(|e| {
+            connector_err!(
+                Internal,
+                NoRetry,
+                "failed to filter batch by path_field: {}",
+                e
+            )
+        })?;
+        result.push((key.map(|s| s.to_string()), filtered));
+    }
+    Ok(result)
+}
+
 pub(crate) fn add_suffix_prefix(
     filename: String,
     prefix: Option<&String>,
@@ -1997,5 +2157,76 @@ mod tests {
         let parts = split_into_parts(data.clone(), 3);
         assert_eq!(parts.len(), 2);
         assert_eq!(parts.concat(), data);
+    }
+
+    #[test]
+    fn test_split_batch_by_column() {
+        use crate::filesystem::sink::split_batch_by_column;
+        use arrow::array::{Int32Array, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
+        use std::sync::Arc;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new("value", DataType::Int32, false),
+        ]));
+
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["a", "b", "a", "c", "b"])),
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5])),
+            ],
+        )
+        .unwrap();
+
+        let result = split_batch_by_column(&batch, 0).unwrap();
+
+        // BTreeMap ordering: "a", "b", "c"
+        assert_eq!(result.len(), 3);
+
+        assert_eq!(result[0].0, Some("a".to_string()));
+        assert_eq!(result[0].1.num_rows(), 2);
+        let vals = result[0].1.column(1).as_any().downcast_ref::<Int32Array>().unwrap();
+        assert_eq!(vals.values(), &[1, 3]);
+
+        assert_eq!(result[1].0, Some("b".to_string()));
+        assert_eq!(result[1].1.num_rows(), 2);
+        let vals = result[1].1.column(1).as_any().downcast_ref::<Int32Array>().unwrap();
+        assert_eq!(vals.values(), &[2, 5]);
+
+        assert_eq!(result[2].0, Some("c".to_string()));
+        assert_eq!(result[2].1.num_rows(), 1);
+        let vals = result[2].1.column(1).as_any().downcast_ref::<Int32Array>().unwrap();
+        assert_eq!(vals.values(), &[4]);
+    }
+
+    #[test]
+    fn test_split_batch_by_column_single_value() {
+        use crate::filesystem::sink::split_batch_by_column;
+        use arrow::array::{Int32Array, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
+        use std::sync::Arc;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new("value", DataType::Int32, false),
+        ]));
+
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["same", "same", "same"])),
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+            ],
+        )
+        .unwrap();
+
+        let result = split_batch_by_column(&batch, 0).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].0, Some("same".to_string()));
+        assert_eq!(result[0].1.num_rows(), 3);
     }
 }

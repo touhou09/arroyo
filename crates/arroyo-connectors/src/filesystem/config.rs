@@ -524,6 +524,15 @@ pub struct DeltaLakeSink {
 
     #[serde(default)]
     pub version: SinkVersion,
+
+    /// When set, each unique value of this field produces an independent Delta table
+    /// under `path/{field_value}/`. The field must be of type TEXT.
+    #[schemars(
+        title = "Path Field",
+        description = "Field whose values determine the sub-path for independent Delta tables"
+    )]
+    #[serde(default)]
+    pub path_field: Option<String>,
 }
 
 impl FromOpts for DeltaLakeSink {
@@ -536,6 +545,7 @@ impl FromOpts for DeltaLakeSink {
             partitioning: opts.pull_struct()?,
             multipart: opts.pull_struct()?,
             version: opts.pull_opt_parsed("sink.version")?.unwrap_or_default(),
+            path_field: opts.pull_opt_str("sink.path_field")?,
         })
     }
 }

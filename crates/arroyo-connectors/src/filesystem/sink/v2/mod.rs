@@ -129,7 +129,7 @@ impl SinkContext {
         let mut iceberg_schema = None;
 
         let commit_state = match table_format {
-            TableFormat::Delta => CommitState::DeltaLake {
+            TableFormat::Delta { .. } => CommitState::DeltaLake {
                 last_version: -1,
                 table: Box::new(
                     load_or_create_table(&provider, &schema.schema_without_timestamp())
@@ -335,7 +335,9 @@ impl<BBW: BatchBufferingWriter + Send + 'static> FileSystemSinkV2<BBW> {
 
     fn commit_strategy(&self) -> CommitStrategy {
         match self.context.as_ref().unwrap().commit_state {
-            CommitState::DeltaLake { .. } | CommitState::Iceberg(_) => CommitStrategy::PerOperator,
+            CommitState::DeltaLake { .. }
+            | CommitState::DeltaLakeDynamic { .. }
+            | CommitState::Iceberg(_) => CommitStrategy::PerOperator,
             CommitState::VanillaParquet => CommitStrategy::PerSubtask,
         }
     }
@@ -813,6 +815,9 @@ impl<BBW: BatchBufferingWriter + Send + 'static> ArrowOperator for FileSystemSin
                     table.commit(epoch, &finished_files).await.map_err(
                         |e| connector_err!(External, WithBackoff, source: e, "failed to commit to iceberg"),
                     )?;
+                }
+                CommitState::DeltaLakeDynamic { .. } => {
+                    unreachable!("DeltaLakeDynamic is not supported in v2 sink");
                 }
                 CommitState::VanillaParquet => {
                     // Nothing to do
